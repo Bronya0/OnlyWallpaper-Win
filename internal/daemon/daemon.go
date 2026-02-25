@@ -71,8 +71,14 @@ func Run() {
 			if err := p.Pause(); err != nil {
 				logger.Printf("暂停播放失败: %v\n", err)
 			}
+			// 锁屏时额外隐藏 WorkerW，彻底消除锁屏界面上的播放框
+			if reason == power.ReasonLockScreen {
+				desktop.HideWorkerW(workerW)
+			}
 		},
 		func() {
+			// 确保锁屏解除后 WorkerW 重新可见（HideWorkerW 可能已隐藏它）
+			desktop.ShowWorkerW(workerW)
 			logger.Println("智能恢复播放")
 			if err := p.Resume(); err != nil {
 				logger.Printf("恢复播放失败: %v\n", err)

@@ -1,21 +1,24 @@
 // Package power 监控系统电源状态和桌面可见性，实现智能节能暂停。
 //
 // 节能策略：
-//  1. 全屏应用检测：当前台有全屏应用运行时（壁纸不可见），自动暂停视频播放
-//  2. 电池供电检测：系统使用电池供电时，自动暂停视频播放以延长续航
-//  3. 自动恢复：当上述条件不再满足时，自动恢复播放
+//  1. 锁屏检测：屏幕锁定时立即暂停（事件驱动，无延迟）
+//  2. 全屏应用检测：当前台有全屏应用运行时（壁纸不可见），自动暂停视频播放
+//  3. 电池供电检测：系统使用电池供电时，自动暂停视频播放以延长续航
+//  4. 自动恢复：当上述条件不再满足时，自动恢复播放
 //
 // 使用的 Win32 API：
+//   - WTSRegisterSessionNotification: 监听锁屏/解锁事件（wtsapi32.dll）
 //   - GetSystemPowerStatus: 检测电池/交流电状态
-//   - GetForegroundWindow + GetWindowRect + GetMonitorInfo: 检测全屏应用
-//   - IsIconic / GetShellWindow / GetDesktopWindow: 排除特殊窗口
+//   - GetForegroundWindow + IsIconic / GetShellWindow / GetDesktopWindow: 检测全屏应用
 //
-// 监控间隔默认为 2 秒，既能及时响应状态变化，又不会过度消耗 CPU。
+// 锁屏检测采用事件驱动（消息-only 窗口 + WTS 会话通知），Win+L 按下后立即响应。
+// 其他条件通过轮询检测，间隔默认 2 秒。
 package power
 
 import (
 	"log"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -26,30 +29,84 @@ import (
 var (
 	user32   = syscall.NewLazyDLL("user32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+	wtsapi32 = syscall.NewLazyDLL("wtsapi32.dll")
 
+	// 全屏 / 电池检测
 	procGetForegroundWindow  = user32.NewProc("GetForegroundWindow")
 	procGetShellWindow       = user32.NewProc("GetShellWindow")
 	procGetDesktopWindow     = user32.NewProc("GetDesktopWindow")
 	procIsIconic             = user32.NewProc("IsIconic")
 	procGetClassNameW        = user32.NewProc("GetClassNameW")
 	procGetSystemPowerStatus = kernel32.NewProc("GetSystemPowerStatus")
+
+	// 锁屏事件驱动：消息-only 窗口 + WTS 会话通知
+	procWTSRegisterSessionNotification   = wtsapi32.NewProc("WTSRegisterSessionNotification")
+	procWTSUnRegisterSessionNotification = wtsapi32.NewProc("WTSUnRegisterSessionNotification")
+	procRegisterClassExW                 = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW                  = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW                   = user32.NewProc("DefWindowProcW")
+	procDestroyWindow                    = user32.NewProc("DestroyWindow")
+	procGetMessageW                      = user32.NewProc("GetMessageW")
+	procDispatchMessageW                 = user32.NewProc("DispatchMessageW")
+	procPostMessageW                     = user32.NewProc("PostMessageW")
+	procPostQuitMessage                  = user32.NewProc("PostQuitMessage")
+	procGetModuleHandleW                 = kernel32.NewProc("GetModuleHandleW")
 )
+
+// Win32 常量
+const (
+	notifyForThisSession = 0            // WTSRegisterSessionNotification 只监听当前会话
+	wmWtsSessionChange   = 0x02B1       // WM_WTSSESSION_CHANGE
+	wtsSessionLock       = 0x7          // WTS_SESSION_LOCK
+	wtsSessionUnlock     = 0x8          // WTS_SESSION_UNLOCK
+	hwndMessage          = ^uintptr(2)  // HWND_MESSAGE = (HWND)(-3)，消息-only 父窗口
+	wmAppStopListener    = 0x0400 + 100 // 自定义消息，用于退出消息泵
+)
+
+// wndClassExW 对应 Win32 WNDCLASSEXW（64 位，80 字节）
+type wndClassExW struct {
+	cbSize        uint32
+	style         uint32
+	lpfnWndProc   uintptr
+	cbClsExtra    int32
+	cbWndExtra    int32
+	hInstance     uintptr
+	hIcon         uintptr
+	hCursor       uintptr
+	hbrBackground uintptr
+	lpszMenuName  uintptr
+	lpszClassName uintptr
+	hIconSm       uintptr
+}
+
+// winMsg 对应 Win32 MSG（64 位，48 字节）
+type winMsg struct {
+	hwnd    uintptr
+	message uint32
+	// Go 会在此处自动插入 4 字节对齐填充，与 Win32 布局一致
+	wParam  uintptr
+	lParam  uintptr
+	time    uint32
+	ptX     int32
+	ptY     int32
+	private uint32
+}
 
 // systemWindowClasses 是属于 Windows 系统的窗口类名（不视为遮挡壁纸的应用窗口）
 var systemWindowClasses = map[string]bool{
-	"Progman":                    true, // 桌面程序管理器
-	"WorkerW":                    true, // 壁纸 WorkerW 层
-	"Shell_TrayWnd":              true, // 任务栏
-	"Shell_SecondaryTrayWnd":     true, // 多显示器副任务栏
-	"NotifyIconOverflowWindow":   true, // 系统托盘溢出窗口
-	"Windows.UI.Core.CoreWindow": true, // UWP 系统 UI 层
-	"XamlExplorerHostIslandWindow": true, // Windows 11 系统 UI
+	"Progman":                             true, // 桌面程序管理器
+	"WorkerW":                             true, // 壁纸 WorkerW 层
+	"Shell_TrayWnd":                       true, // 任务栏
+	"Shell_SecondaryTrayWnd":              true, // 多显示器副任务栏
+	"NotifyIconOverflowWindow":            true, // 系统托盘溢出窗口
+	"Windows.UI.Core.CoreWindow":          true, // UWP 系统 UI 层
+	"XamlExplorerHostIslandWindow":        true, // Windows 11 系统 UI
 	"TopLevelWindowForOverflowXamlIsland": true, // 任务栏 Overflow
 }
 
 // systemPowerStatus 对应 Win32 SYSTEM_POWER_STATUS 结构体
 type systemPowerStatus struct {
-	ACLineStatus        byte   // 0=电池, 1=交流电, 255=未知
+	ACLineStatus        byte // 0=电池, 1=交流电, 255=未知
 	BatteryFlag         byte
 	BatteryLifePercent  byte
 	SystemStatusFlag    byte
@@ -64,6 +121,7 @@ const (
 	ReasonNone       PauseReason = iota // 无暂停
 	ReasonFullscreen                    // 全屏应用遮挡
 	ReasonBattery                       // 电池供电节能
+	ReasonLockScreen                    // 屏幕已锁定
 )
 
 // String 返回暂停原因的中文描述
@@ -73,13 +131,15 @@ func (r PauseReason) String() string {
 		return "全屏应用遮挡"
 	case ReasonBattery:
 		return "电池供电节能"
+	case ReasonLockScreen:
+		return "屏幕已锁定"
 	default:
 		return ""
 	}
 }
 
 // Monitor 电源状态和桌面可见性监控器。
-// 周期性检查系统状态，在需要时触发回调函数。
+// 锁屏通过 WTS 会话通知事件驱动（立即响应），其他条件通过周期轮询检测。
 type Monitor struct {
 	cfg           *config.Config
 	onPause       func(PauseReason) // 需要暂停时的回调
@@ -91,6 +151,11 @@ type Monitor struct {
 	paused      bool
 	pauseReason PauseReason
 	stopCh      chan struct{}
+
+	// 锁屏检测（事件驱动）
+	sessionLocked atomic.Bool // true = 屏幕已锁定
+	msgHwnd       uintptr     // 消息-only 窗口句柄
+	wndProcCb     uintptr     // WndProc 回调（防止被 GC 回收）
 }
 
 // NewMonitor 创建新的监控器实例。
@@ -108,18 +173,27 @@ func NewMonitor(cfg *config.Config, logger *log.Logger, onPause func(PauseReason
 	}
 }
 
-// Start 启动监控循环（非阻塞，在新 goroutine 中运行）
+// Start 启动监控循环（非阻塞）。
+// 同时启动 WTS 会话通知监听（锁屏立即响应）和轮询循环（全屏/电池检测）。
 func (m *Monitor) Start() {
+	go m.startSessionListener()
 	go m.run()
 }
 
-// Stop 停止监控循环
+// Stop 停止所有监控
 func (m *Monitor) Stop() {
 	select {
 	case <-m.stopCh:
 		// 已经停止
 	default:
 		close(m.stopCh)
+	}
+	// 通知消息泵退出
+	m.mu.Lock()
+	hwnd := m.msgHwnd
+	m.mu.Unlock()
+	if hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmAppStopListener, 0, 0)
 	}
 }
 
@@ -180,6 +254,11 @@ func (m *Monitor) check() {
 
 // shouldPause 综合判断是否应暂停播放
 func (m *Monitor) shouldPause() (bool, PauseReason) {
+	// 最优先：锁屏状态（由 WTS 事件驱动，无轮询延迟）
+	if m.sessionLocked.Load() {
+		return true, ReasonLockScreen
+	}
+
 	// 优先检查电池状态（更重要的节能策略）
 	if m.cfg.AutoPauseBattery && isOnBattery() {
 		return true, ReasonBattery
@@ -197,6 +276,97 @@ func (m *Monitor) shouldPause() (bool, PauseReason) {
 	}
 
 	return false, ReasonNone
+}
+
+// startSessionListener 创建消息-only 窗口并注册 WTS 会话变更通知。
+// 当系统锁屏（Win+L）时，WM_WTSSESSION_CHANGE 消息立即触发，
+// 无需等待用户与解锁界面交互。
+// 此函数在独立 goroutine 中运行，包含完整消息泵。
+func (m *Monitor) startSessionListener() {
+	className, _ := syscall.UTF16PtrFromString("OWSessionListener")
+
+	// WndProc 回调：仅处理 WTS 会话变更和自定义退出消息
+	wndProc := syscall.NewCallback(func(hwnd, message, wParam, lParam uintptr) uintptr {
+		switch message {
+		case wmWtsSessionChange:
+			switch wParam {
+			case wtsSessionLock:
+				m.sessionLocked.Store(true)
+				if m.logger != nil {
+					m.logger.Println("[WTS] 屏幕已锁定，立即暂停")
+				}
+				m.check() // 立即触发暂停，无需等待下次轮询
+			case wtsSessionUnlock:
+				m.sessionLocked.Store(false)
+				if m.logger != nil {
+					m.logger.Println("[WTS] 屏幕已解锁，恢复检测")
+				}
+				m.check()
+			}
+		case wmAppStopListener:
+			procPostQuitMessage.Call(0)
+			return 0
+		}
+		r, _, _ := procDefWindowProcW.Call(hwnd, message, wParam, lParam)
+		return r
+	})
+	// 保持引用，防止 GC 回收回调
+	m.mu.Lock()
+	m.wndProcCb = wndProc
+	m.mu.Unlock()
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	wc := wndClassExW{
+		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		lpfnWndProc:   wndProc,
+		hInstance:     hInst,
+		lpszClassName: uintptr(unsafe.Pointer(className)),
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	hwnd, _, _ := procCreateWindowExW.Call(
+		0,                                  // dwExStyle
+		uintptr(unsafe.Pointer(className)), // lpClassName
+		0,                                  // lpWindowName
+		0,                                  // dwStyle
+		0, 0, 0, 0,                         // x, y, w, h
+		hwndMessage, // hWndParent = HWND_MESSAGE（不可见的消息-only 窗口）
+		0, hInst, 0,
+	)
+	if hwnd == 0 {
+		if m.logger != nil {
+			m.logger.Println("警告: 创建会话监听窗口失败，锁屏检测不可用")
+		}
+		return
+	}
+
+	m.mu.Lock()
+	m.msgHwnd = hwnd
+	m.mu.Unlock()
+
+	// 注册 WTS 会话变更通知（当前会话）
+	ret, _, _ := procWTSRegisterSessionNotification.Call(hwnd, notifyForThisSession)
+	if ret == 0 && m.logger != nil {
+		m.logger.Println("警告: WTSRegisterSessionNotification 失败，锁屏检测不可用")
+	}
+
+	defer func() {
+		procWTSUnRegisterSessionNotification.Call(hwnd)
+		procDestroyWindow.Call(hwnd)
+		m.mu.Lock()
+		m.msgHwnd = 0
+		m.mu.Unlock()
+	}()
+
+	// 消息泵：阻塞直到收到 WM_QUIT（由 wmAppStopListener 触发）
+	var msg winMsg
+	for {
+		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		if r == 0 || r == ^uintptr(0) { // 0=WM_QUIT，^0=error
+			break
+		}
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+	}
 }
 
 // isOnBattery 调用 Win32 GetSystemPowerStatus 检测是否使用电池供电

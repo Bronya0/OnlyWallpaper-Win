@@ -128,6 +128,7 @@ func (p *Player) Start(sourcePath string) error {
 		"--no-osc",
 		"--no-osd-bar",
 		"--no-input-default-bindings",
+		"--input-media-keys=no", // 禁用 Windows 媒体传输控件 (SMTC)，防止锁屏界面显示播放栏
 		"--cursor-autohide=always",
 		"--keepaspect=yes",
 		"--panscan=0",
