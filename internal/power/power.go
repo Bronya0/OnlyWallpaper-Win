@@ -36,6 +36,9 @@ var (
 	procGetShellWindow       = user32.NewProc("GetShellWindow")
 	procGetDesktopWindow     = user32.NewProc("GetDesktopWindow")
 	procIsIconic             = user32.NewProc("IsIconic")
+	procIsZoomed             = user32.NewProc("IsZoomed")
+	procIsWindowVisible      = user32.NewProc("IsWindowVisible")
+	procEnumWindows          = user32.NewProc("EnumWindows")
 	procGetClassNameW        = user32.NewProc("GetClassNameW")
 	procGetSystemPowerStatus = kernel32.NewProc("GetSystemPowerStatus")
 
@@ -102,6 +105,12 @@ var systemWindowClasses = map[string]bool{
 	"Windows.UI.Core.CoreWindow":          true, // UWP 系统 UI 层
 	"XamlExplorerHostIslandWindow":        true, // Windows 11 系统 UI
 	"TopLevelWindowForOverflowXamlIsland": true, // 任务栏 Overflow
+	"SHELLDLL_DefView":                    true, // 桌面图标容器
+	"SysListView32":                       true, // 桌面图标列表
+	"SystemTray_Main":                     true, // 系统托盘
+	"TrayNotifyWnd":                       true, // 托盘通知窗口
+	"MSTaskListWClass":                    true, // 任务栏按钮
+	"TaskbandSizer":                       true, // 任务栏大小调整器
 }
 
 // systemPowerStatus 对应 Win32 SYSTEM_POWER_STATUS 结构体
@@ -267,10 +276,14 @@ func (m *Monitor) shouldPause() (bool, PauseReason) {
 	// 检查是否有全屏应用（壁纸不可见时无需播放）
 	if m.cfg.AutoPauseFullscreen {
 		pauseNeeded, className := isForegroundAppWindow()
-		if pauseNeeded {
-			if m.logger != nil {
-				m.logger.Printf("前台应用窗口 (class=%s)，暂停播放\n", className)
+		if m.logger != nil {
+			if pauseNeeded {
+				m.logger.Printf("[前台应用检测] 检测到应用窗口 (class=%s)，暂停播放\n", className)
+			} else {
+				m.logger.Printf("[前台应用检测] 桌面可见，无应用遮挡\n")
 			}
+		}
+		if pauseNeeded {
 			return true, ReasonFullscreen
 		}
 	}
@@ -390,42 +403,63 @@ func getWindowClassName(hwnd uintptr) string {
 	return syscall.UTF16ToString(buf)
 }
 
-// isForegroundAppWindow 检测前台是否有应用窗口（不是桌面）。
-// 返回 (true, 类名) 表示有应用窗口需要暂停，(false, "") 表示在桌面可以播放。
+// isForegroundAppWindow 检测是否有应用窗口遮挡桌面。
+// 返回 (true, 类名) 表示有应用窗口遮挡，(false, "") 表示桌面可见。
 //
-// 判断逻辑：
-//  1. 获取前台窗口
-//  2. 如果没有前台窗口（句柄为 0）→ 桌面可见
-//  3. 排除已知系统窗口类名（桌面、任务栏等）→ 桌面可见
-//  4. 排除最小化窗口 → 桌面可见
-//  5. 其余情况（有普通应用窗口在前台）→ 桌面不可见，暂停
+// 两步检测策略：
+//  1. 快速路径：前台窗口是非系统应用窗口且未最小化 → 直接暂停
+//  2. 慢速路径：前台是系统窗口（如任务栏）时，遍历查找是否有最大化的应用
+//     - 只检查最大化窗口（IsZoomed），避免将后台普通窗口误判为遮挡
+//     - 这解决了"点击任务栏，后台应用仍最大化"导致误播放的问题
+//     - 同时保证真正回到桌面时（所有应用未最大化），能正常播放
 func isForegroundAppWindow() (bool, string) {
-	// 获取当前前台窗口句柄
 	foreground, _, _ := procGetForegroundWindow.Call()
-	if foreground == 0 {
-		// 没有前台窗口，桌面可见
-		return false, ""
-	}
-
-	// 排除桌面窗口句柄
 	shellWindow, _, _ := procGetShellWindow.Call()
 	desktopWindow, _, _ := procGetDesktopWindow.Call()
-	if foreground == shellWindow || foreground == desktopWindow {
-		return false, ""
+
+	// 快速路径：前台是真实的应用窗口
+	if foreground != 0 && foreground != shellWindow && foreground != desktopWindow {
+		className := getWindowClassName(foreground)
+		if !systemWindowClasses[className] {
+			isMinimized, _, _ := procIsIconic.Call(foreground)
+			if isMinimized == 0 {
+				return true, className
+			}
+		}
 	}
 
-	// 排除已知系统窗口类名（任务栏、WorkerW 等）
-	className := getWindowClassName(foreground)
-	if systemWindowClasses[className] {
-		return false, ""
-	}
+	// 慢速路径：前台是系统窗口（任务栏等），检查是否有最大化的应用
+	// 只有最大化的窗口才真正遮挡了桌面，普通的后台窗口不算
+	var foundMaximized bool
+	var maxClassName string
 
-	// 排除最小化窗口（不遮挡桌面）
-	isMinimized, _, _ := procIsIconic.Call(foreground)
-	if isMinimized != 0 {
-		return false, ""
-	}
+	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+		// 只关心可见且最大化的窗口
+		isVisible, _, _ := procIsWindowVisible.Call(hwnd)
+		if isVisible == 0 {
+			return 1
+		}
+		isMaximized, _, _ := procIsZoomed.Call(hwnd)
+		if isMaximized == 0 {
+			return 1
+		}
 
-	// 前台是真实的应用窗口，暂停播放
-	return true, className
+		// 排除桌面窗口
+		if hwnd == shellWindow || hwnd == desktopWindow {
+			return 1
+		}
+
+		// 排除系统窗口类
+		windowClassName := getWindowClassName(hwnd)
+		if systemWindowClasses[windowClassName] {
+			return 1
+		}
+
+		foundMaximized = true
+		maxClassName = windowClassName
+		return 0 // 停止枚举
+	})
+
+	procEnumWindows.Call(cb, 0)
+	return foundMaximized, maxClassName
 }
