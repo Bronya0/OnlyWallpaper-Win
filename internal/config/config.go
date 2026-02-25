@@ -52,6 +52,9 @@ type Config struct {
 
 	// AutoPauseBattery 使用电池供电时自动暂停壁纸播放，延长续航。
 	AutoPauseBattery bool `json:"auto_pause_battery"`
+
+	// Shuffle 目录模式下是否随机打乱视频播放顺序。默认 false（按文件名顺序）。
+	Shuffle bool `json:"shuffle"`
 }
 
 // DefaultConfig 返回合理的默认配置

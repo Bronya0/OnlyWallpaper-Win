@@ -69,6 +69,7 @@ func printUsage() {
   --video    MP4 视频文件或包含视频的目录路径
   --audio    是否播放声音 (true/false，默认: false)
   --volume   音量 (0-100，仅 --audio=true 时生效，默认: 50)
+  --shuffle  随机打乱目录中的视频播放顺序（默认: false，按文件名顺序）
 
 示例:
   onlywallpaper start --video C:\Videos\wallpaper.mp4
@@ -97,6 +98,7 @@ func cmdStart() {
 	videoFlag := fs.String("video", "", "视频文件或目录路径")
 	audioFlag := fs.Bool("audio", false, "是否播放声音")
 	volumeFlag := fs.Int("volume", -1, "音量 (0-100)")
+	shuffleFlag := fs.Bool("shuffle", false, "随机打乱目录中的视频播放顺序")
 	fs.Parse(os.Args[2:])
 
 	// 检查 mpv 是否可用
@@ -132,6 +134,14 @@ func cmdStart() {
 			fmt.Printf("找到 %d 个视频文件\n", len(videos))
 		}
 		cfg.VideoPath = absPath
+	}
+
+	// 随机播放：显式指定 --shuffle 时开启
+	if *shuffleFlag {
+		cfg.Shuffle = true
+	} else {
+		// 未指定时重置为顺序播放（不继承上次配置）
+		cfg.Shuffle = false
 	}
 
 	// 音频控制：显式指定 --audio 时开启声音

@@ -1,6 +1,6 @@
 # OnlyWallpaper-Win
 
-将本地 MP4 视频设置为 Windows 桌面动态壁纸的工具。支持单文件播放和目录顺序播放，功能精简无缺陷，专注稳定可靠。
+将本地视频设置为 Windows 桌面动态壁纸的工具。支持单文件播放和目录顺序/随机播放，功能精简无缺陷，专注稳定可靠。
 
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-blue)
@@ -9,9 +9,11 @@
 ## 功能特性
 
 - ✅ **后台守护进程运行** - 一行命令启动，默认静默运行
-- ✅ **单文件与目录播放** - 指定视频或包含视频的目录，按文件名顺序播放
+- ✅ **单文件与目录播放** - 指定视频或包含视频的目录，按文件名顺序或随机播放
+- ✅ **随机播放支持** - `--shuffle` 选项随机打乱目录视频顺序
+- ✅ **保持宽高比** - 竖屏、横屏视频均完整显示，不拉伸裁剪
 - ✅ **硬件加速解码** - 使用 mpv 的 `--hwdec=auto` 自动启用 DXVA2/D3D11VA
-- ✅ **智能节能暂停** - 全屏应用时自动暂停（壁纸不可见）、电池供电时暂停、自动恢复
+- ✅ **智能节能暂停** - 有应用窗口时自动暂停（桌面不可见）、电池供电时暂停、自动恢复
 - ✅ **灵活音频控制** - 可选播放声音，静音时完全跳过音频解码节省资源
 - ✅ **开机自启支持** - 自动在系统启动时加载上次的壁纸配置
 - ✅ **命令行控制** - start/stop/status 等操作
@@ -91,6 +93,7 @@ onlywallpaper start [选项]
 - `--video <路径>` (必需) - 视频文件或包含视频的目录
 - `--audio` (可选) - 启用声音播放（默认关闭以节省资源）
 - `--volume <0-100>` (可选) - 音量大小，仅在 `--audio` 启用时有效（默认 50）
+- `--shuffle` (可选) - 随机打乱目录中的视频播放顺序（默认按文件名顺序）
 
 **示例:**
 ```bash
@@ -106,8 +109,11 @@ onlywallpaper start --video "C:\Videos\beach.mp4" --volume 30
 # 播放目录中的视频（按文件名顺序）
 onlywallpaper start --video "C:\Videos\city\"
 
-# 目录播放 + 带声音
-onlywallpaper start --video "D:\动态壁纸\" --audio --volume 40
+# 目录随机播放
+onlywallpaper start --video "C:\Videos\city\" --shuffle
+
+# 目录随机播放 + 带声音
+onlywallpaper start --video "D:\动态壁纸\" --shuffle --audio --volume 40
 ```
 
 #### stop - 停止动态壁纸
@@ -162,6 +168,7 @@ onlywallpaper autostart
   "enable_audio": false,
   "volume": 50,
   "hwdec": "auto",
+  "shuffle": false,
   "auto_pause_fullscreen": true,
   "auto_pause_battery": true
 }
@@ -171,13 +178,14 @@ onlywallpaper autostart
 - `video_path` - 上次启动的视频路径或目录
 - `enable_audio` - 是否播放声音 (true/false)
 - `volume` - 音量 (0-100)
+- `shuffle` - 目录模式下是否随机播放 (true/false)
 - `hwdec` - 硬件解码模式
   - `auto` (默认) - 自动选择最优，支持 DXVA2/D3D11VA
   - `auto-safe` - 安全模式选择
   - `d3d11va` - 强制使用 Direct3D 11 解码
   - `dxva2` - 强制使用 DXVA2 解码
   - `no` - 禁用硬件解码（不推荐，CPU 占用高）
-- `auto_pause_fullscreen` - 全屏应用时自动暂停
+- `auto_pause_fullscreen` - 有应用窗口时自动暂停（回到桌面自动恢复）
 - `auto_pause_battery` - 电池供电时自动暂停
 
 ## 支持的视频格式
@@ -194,17 +202,17 @@ onlywallpaper autostart
 
 OnlyWallpaper-Win 内置智能节能机制，在特定条件下自动暂停壁纸以节省资源：
 
-### 全屏应用检测
+### 应用窗口检测
 
 **工作原理:**
 - 后台监控前台窗口 (每 2 秒检查一次)
-- 判断窗口是否完全覆盖显示器区域
-- 若有全屏应用，自动暂停壁纸
-- 全屏应用关闭后自动恢复
+- 只要有任何普通应用窗口在前台，就自动暂停壁纸
+- 回到桌面（最小化所有窗口）后自动恢复
+- 自动忽略任务栏、系统托盘等系统窗口
 
 **场景:**
-- 玩游戏、看电影、全屏演示时，壁纸自动暂停
-- 壁纸被遮挡也无法看到，暂停可节省 CPU/GPU 和电量
+- 使用浏览器、编辑器、游戏等任何应用时，壁纸自动暂停节省资源
+- 按 `Win + D` 回到桌面后，壁纸自动恢复播放
 
 ### 电池供电检测
 
@@ -226,6 +234,8 @@ OnlyWallpaper-Win 内置智能节能机制，在特定条件下自动暂停壁�
   "auto_pause_battery": false
 }
 ```
+
+> **注意：** 禁用 `auto_pause_fullscreen` 后，壁纸将在所有情况下持续播放（包括使用其他应用时），会持续占用 GPU 资源。
 
 ## 性能优化
 
@@ -264,7 +274,7 @@ mpv --hwdec=auto --info <video_file>
 
 ### Q: 目录播放时，视频顺序不对
 
-目录播放按**文件名的字典序**排序。例如：
+目录播放默认按**文件名的字典序**排序。例如：
 ```
 1-intro.mp4
 2-main.mp4
@@ -278,9 +288,24 @@ mpv --hwdec=auto --info <video_file>
 10-outro.mp4
 ```
 
-### Q: 壁纸全屏时不出现
+或使用 `--shuffle` 启用随机播放，不关心顺序：
+```bash
+onlywallpaper start --video "C:\Videos\" --shuffle
+```
 
-这是**正常行为**。工具在检测到全屏应用（游戏、视频播放器等）时会自动暂停。关闭全屏应用后，壁纸会自动恢复。
+### Q: 壁纸回到桌面才播放，打开其他窗口就暂停了？
+
+这是**正常行为**，也是设计如此。只有当桌面可见（没有任何应用窗口遮挡）时才播放壁纸，其他情况下自动暂停以节省 CPU/GPU 资源。
+
+若要在所有情况下持续播放，编辑配置文件将 `auto_pause_fullscreen` 设为 `false`。
+
+### Q: 目录中有大量视频文件（几百个）能否正常播放？
+
+可以。当视频文件超过 100 个时，工具会自动生成临时播放列表文件（`%APPDATA%\OnlyWallpaper\playlist.m3u`）来避免 Windows 命令行长度限制（32KB），mpv 会从该文件加载播放列表。
+
+### Q: 竖屏视频显示不全，两边被裁剪？
+
+当前版本已修复此问题：视频默认保持原始宽高比（`--keepaspect=yes`），不会强制拉伸。竖屏视频会在两侧显示黑边，内容完整可见。
 
 ### Q: 如何完全卸载？
 

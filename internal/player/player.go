@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"net"
 	"os"
 	"os/exec"
@@ -131,6 +132,13 @@ func (p *Player) Start(sourcePath string) error {
 		"--keepaspect=yes",
 		"--panscan=0",
 		fmt.Sprintf("--input-ipc-server=%s", config.MpvPipeName),
+	}
+
+	// 随机打乱视频顺序（目录模式 + shuffle 开启时）
+	if isDir && p.cfg.Shuffle && len(videos) > 1 {
+		rand.Shuffle(len(videos), func(i, j int) {
+			videos[i], videos[j] = videos[j], videos[i]
+		})
 	}
 
 	// 循环模式：单文件用 loop-file，多文件用 loop-playlist
